@@ -1903,21 +1903,23 @@
   /* ========================================================================
      INLINE TEXT EDITING
      ======================================================================== */
-  function openInlineEditor({ x, y, w, h, value, onCommit }) {
+  function openInlineEditor({ x, y, w, h, value, placeholder = '', onCommit }) {
     const rect = els.canvasSvg.getBoundingClientRect();
     const screenX = x * ui.zoom + ui.panX;
     const screenY = y * ui.zoom + ui.panY;
     const ed = els.inlineEditor;
+    const edW = Math.max(130, w * ui.zoom);
+    const edH = Math.max(38, Math.min(92, h * ui.zoom));
 
     ed.value = value || '';
-    ed.style.left = `${clamp(screenX, 8, rect.width - 140)}px`;
-    ed.style.top = `${clamp(screenY, 8, rect.height - 60)}px`;
-    ed.style.width = `${Math.max(120, w * ui.zoom)}px`;
-    ed.style.height = `${Math.max(36, Math.min(84, h * ui.zoom))}px`;
+    ed.placeholder = placeholder;
+    ed.style.left = `${clamp(screenX, 8, Math.max(8, rect.width - edW - 8))}px`;
+    ed.style.top = `${clamp(screenY, 8, Math.max(8, rect.height - edH - 8))}px`;
+    ed.style.width = `${edW}px`;
+    ed.style.height = `${edH}px`;
     ed.hidden = false;
-    ed.focus();
-    ed.select();
 
+    const openedAt = performance.now();
     let finished = false;
     const finish = (save) => {
       if (finished) return;
@@ -1928,8 +1930,16 @@
       if (save) onCommit(ed.value.trim());
     };
 
-    ed.onblur = () => finish(true);
+    ed.onblur = () => {
+      // Prevent the finishing mouseup of a double-click from dismissing the editor
+      if (performance.now() - openedAt < 120) {
+        requestAnimationFrame(() => { if (!finished) ed.focus(); });
+        return;
+      }
+      finish(true);
+    };
     ed.onkeydown = (e) => {
+      e.stopPropagation();
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         finish(true);
@@ -1938,6 +1948,52 @@
         finish(false);
       }
     };
+
+    requestAnimationFrame(() => {
+      if (finished) return;
+      ed.focus();
+      ed.select();
+    });
+  }
+
+  function editNodeInline(node) {
+    if (!node) return;
+    openInlineEditor({
+      x: node.x + 8,
+      y: node.y + node.h / 2 - 22,
+      w: node.w - 16,
+      h: 44,
+      value: node.label,
+      placeholder: 'Escribe el texto...',
+      onCommit: (val) => {
+        if (val) {
+          node.label = val;
+          commitHistory();
+          renderNodes();
+          renderInspector();
+        }
+      }
+    });
+  }
+
+  function editEdgeInline(edge) {
+    if (!edge) return;
+    const geom = computeEdgeGeometry(edge);
+    if (!geom) return;
+    openInlineEditor({
+      x: geom.labelPos.x - 70,
+      y: geom.labelPos.y - 19,
+      w: 140,
+      h: 38,
+      value: edge.label || '',
+      placeholder: 'Ej: Sí, No...',
+      onCommit: (val) => {
+        edge.label = val;
+        commitHistory();
+        renderEdges();
+        renderInspector();
+      }
+    });
   }
 
   /* ========================================================================
@@ -1980,6 +2036,10 @@
      ======================================================================== */
   function bindCanvasEvents() {
     const svg = els.canvasSvg;
+    let lastClick = { kind: null, id: null, time: 0 };
+
+    els.inlineEditor.addEventListener('pointerdown', (e) => e.stopPropagation());
+    els.inlineEditor.addEventListener('mousedown', (e) => e.stopPropagation());
 
     // Drag & Drop from palette
     els.canvasContainer.addEventListener('dragover', (e) => {
@@ -2071,9 +2131,19 @@
         return;
       }
 
-      // 4. Select / drag node(s)
+      // 4. Select / drag node(s) — or double-click to edit text directly
       if (nodeEl) {
         const nodeId = nodeEl.dataset.nodeId;
+        const now = performance.now();
+        if (!e.shiftKey && lastClick.kind === 'node' && lastClick.id === nodeId && now - lastClick.time < 420) {
+          lastClick = { kind: null, id: null, time: 0 };
+          e.preventDefault();
+          const node = state.nodes.find(n => n.id === nodeId);
+          editNodeInline(node);
+          return;
+        }
+        lastClick = { kind: 'node', id: nodeId, time: now };
+
         ui.selectedEdge = null;
         ui.selectedLane = null;
 
@@ -2104,10 +2174,21 @@
         return;
       }
 
-      // 5. Select edge
+      // 5. Select edge — or double-click to edit label directly
       if (edgeEl) {
+        const edgeId = edgeEl.dataset.edgeId;
+        const now = performance.now();
+        if (lastClick.kind === 'edge' && lastClick.id === edgeId && now - lastClick.time < 420) {
+          lastClick = { kind: null, id: null, time: 0 };
+          e.preventDefault();
+          const edge = state.edges.find(ed => ed.id === edgeId);
+          editEdgeInline(edge);
+          return;
+        }
+        lastClick = { kind: 'edge', id: edgeId, time: now };
+
         clearSelection();
-        ui.selectedEdge = edgeEl.dataset.edgeId;
+        ui.selectedEdge = edgeId;
         renderAll();
         renderInspector();
         return;
@@ -2329,49 +2410,17 @@
       interaction = null;
     });
 
-    // Double click to edit text inline
+    // Double click fallback to edit text inline
     svg.addEventListener('dblclick', (e) => {
+      if (!els.inlineEditor.hidden) return;
       const nodeEl = e.target.closest('.node-group');
       if (nodeEl) {
-        const node = state.nodes.find(n => n.id === nodeEl.dataset.nodeId);
-        if (!node) return;
-        openInlineEditor({
-          x: node.x + 8,
-          y: node.y + node.h / 2 - 20,
-          w: node.w - 16,
-          h: 40,
-          value: node.label,
-          onCommit: (val) => {
-            if (val) {
-              node.label = val;
-              commitHistory();
-              renderNodes();
-              renderInspector();
-            }
-          }
-        });
+        editNodeInline(state.nodes.find(n => n.id === nodeEl.dataset.nodeId));
         return;
       }
-
       const edgeEl = e.target.closest('.edge-group');
       if (edgeEl) {
-        const edge = state.edges.find(ed => ed.id === edgeEl.dataset.edgeId);
-        if (!edge) return;
-        const geom = computeEdgeGeometry(edge);
-        if (!geom) return;
-        openInlineEditor({
-          x: geom.labelPos.x - 65,
-          y: geom.labelPos.y - 18,
-          w: 130,
-          h: 36,
-          value: edge.label || '',
-          onCommit: (val) => {
-            edge.label = val;
-            commitHistory();
-            renderEdges();
-            renderInspector();
-          }
-        });
+        editEdgeInline(state.edges.find(ed => ed.id === edgeEl.dataset.edgeId));
       }
     });
 
@@ -3265,6 +3314,18 @@
       }
 
       if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); deleteSelected(); return; }
+      if (e.key === 'Enter' || e.key === 'F2') {
+        if (ui.selectedNodes.size === 1) {
+          e.preventDefault();
+          editNodeInline(state.nodes.find(n => n.id === [...ui.selectedNodes][0]));
+          return;
+        }
+        if (ui.selectedEdge) {
+          e.preventDefault();
+          editEdgeInline(state.edges.find(ed => ed.id === ui.selectedEdge));
+          return;
+        }
+      }
       if (e.key.toLowerCase() === 'v') setTool('select');
       if (e.key.toLowerCase() === 'h') setTool('pan');
       if (e.key.toLowerCase() === 'c') setTool('connect');
